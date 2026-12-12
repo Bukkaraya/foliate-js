@@ -263,11 +263,24 @@ const TOUCH_SELECTION_CORNER_HOLD_MS = 420
 const TOUCH_SELECTION_CORNER_COOLDOWN_MS = 520
 const TOUCH_SELECTION_CORNER_MIN_PX = 40
 const TOUCH_SELECTION_CORNER_MAX_PX = 88
+const TOUCH_RELEASE_WINDOW_MS = 100 // only finger movement this recent decides whether a release is steep
+const TOUCH_STEEP_TURN_SHARE = 0.3 // a steep release turns only past this share of the page
 const TOUCH_STATE_IDLE = 'IDLE'
 const TOUCH_PENDING = 'TOUCH_PENDING'
 const TOUCH_SWIPE = 'TOUCH_SWIPE'
 const SELECTION_PRIMED = 'SELECTION_PRIMED'
 const SELECTION_ACTIVE = 'SELECTION_ACTIVE'
+
+// Whether the finger samples ({ t, x, y }) in the last TOUCH_RELEASE_WINDOW_MS
+// before release went further across the page-turn axis than along it, i.e.
+// steeper than 45°. Fewer than two recent samples are not steep.
+const isSteepTouchRelease = (samples, releasedAt, vertical) => {
+    const recent = samples.filter(s => releasedAt - s.t <= TOUCH_RELEASE_WINDOW_MS)
+    if (recent.length < 2) return false
+    const first = recent[0], last = recent[recent.length - 1]
+    const dx = Math.abs(last.x - first.x), dy = Math.abs(last.y - first.y)
+    return vertical ? dx > dy : dy > dx
+}
 
 const makeMarginals = (length, part) => Array.from({ length }, () => {
     const div = document.createElement('div')
@@ -1688,6 +1701,8 @@ export class Paginator extends HTMLElement {
             t: e.timeStamp,
             startTime: e.timeStamp,
             vx: 0, vy: 0,
+            // Recent finger positions for the steep-release check at touchend.
+            samples: touch ? [{ t: e.timeStamp, x: touch.screenX, y: touch.screenY }] : [],
             owner: TOUCH_PENDING,
             cornerDir: 0,
             cornerSince: 0,
@@ -1836,6 +1851,10 @@ export class Paginator extends HTMLElement {
             }
             return
         }
+        state.samples.push({ t: e.timeStamp, x, y })
+        while (state.samples.length > 2
+            && e.timeStamp - state.samples[0].t > TOUCH_RELEASE_WINDOW_MS)
+            state.samples.shift()
         const preview = this.#swipePreview
         if (!preview) return
         const delta = this.#vertical ? dy : dx
@@ -1860,7 +1879,7 @@ export class Paginator extends HTMLElement {
         } catch { /* cross-origin iframe — ignore */ }
         return false
     }
-    #onTouchEnd() {
+    #onTouchEnd(e) {
         const state = this.#touchState
         this.#clearTouchHoldTimer()
         this.#resetTouchSelectionCornerHold()
@@ -1887,6 +1906,7 @@ export class Paginator extends HTMLElement {
             return
         }
         if (owner !== TOUCH_SWIPE) return
+        const steep = isSteepTouchRelease(state.samples, e.timeStamp, this.#vertical)
 
         // Use requestAnimationFrame to let the browser settle viewport
         // scale after pinch gestures before deciding on navigation.
@@ -1902,7 +1922,13 @@ export class Paginator extends HTMLElement {
             const { size } = this
 
             const velocity = this.#vertical ? Math.abs(vy) : Math.abs(vx)
-            const shouldTurn = absDisplacement > size * 0.15 || velocity > 0.3
+            // A fast flick that goes mostly up or down is not a page turn, as
+            // with animated turns: when the release is steep, speed does not
+            // count and the finger must really have pulled the page past
+            // TOUCH_STEEP_TURN_SHARE of its size.
+            const shouldTurn = steep
+                ? absDisplacement > size * TOUCH_STEEP_TURN_SHARE
+                : absDisplacement > size * 0.15 || velocity > 0.3
 
             if (shouldTurn && absDisplacement > 1) {
                 const forward = (displacement > 0) !== this.#rtl
